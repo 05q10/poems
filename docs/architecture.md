@@ -101,13 +101,16 @@ Every claim or structured literary entry is classified into one of three values:
 ## 6. LangGraph Checkpointing, Final Saved Analysis Separation & LangSmith Tracing
 
 ### Separation of Checkpoints from Final Saved Poem Analysis
-- **Execution Checkpoints (`langgraph` schema)**: `langgraph-checkpoint-postgres` (`AsyncPostgresSaver`) stores intermediate graph state, retryable workflow steps, and conversational tutor turns in a dedicated PostgreSQL schema (`langgraph`). Checkpoints are ephemeral/execution-state records.
-- **Final Saved Poem Analysis (`public` schema)**: Verified, publication-ready literary structures (`poems`, `poem_stanzas`, `literary_citations`) live in separate `public` domain tables. Only after the LangGraph `citation_verifier` node passes does the application commit the final structured analysis to `poem_stanzas` and `literary_citations`. Deleting or resetting a LangGraph checkpoint thread never corrupts saved poem analyses, and re-running analysis overwrites/versions the saved analysis cleanly.
+- **Execution Checkpoints (`langgraph` schema)**: `AsyncSafePostgresSaver(PostgresSaver)` (`backend/app/graph/checkpointer.py`) executes synchronous `psycopg` queries under worker threads (`anyio.to_thread.run_sync` + lock) compatible with Windows `ProactorEventLoop` and Linux `epoll`, storing intermediate graph execution state inside PostgreSQL schema `langgraph` (`search_path=langgraph,public`).
+- **Final Saved Poem Analysis (`public` schema)**: Verified literary structures (`poems`, `poem_stanzas`, `poem_lines`, annotation tables, and `literary_citations`) live in `public` tables and are written in a single atomic transaction by `public.commit_poem_analysis` (`0006_atomic_analysis_commit_rpc.sql`) only after deterministic citation verification passes. Deleting or resetting a checkpoint never corrupts saved poem analyses, and re-running creates a new `analysis_versions` row cleanly.
 - **Thread Scoping & Ownership Guard**:
-  - Analysis pipelines use deterministic thread IDs such as `analysis:{user_id}:{poem_id}`.
-  - Tutor chat sessions use `chat:{user_id}:{poem_id}:{session_id}`.
-  - FastAPI + user-scoped repositories verify `(user_id, poem_id)` ownership before reading or resuming any LangGraph `thread_id`, preventing cross-user checkpoint access.
+  - Analysis runs use deterministic user-scoped thread IDs `analysis:{user_id}:{poem_id}:{analysis_version_id}` enforced via `assert_thread_belongs_to_user`.
+  - Tutor chat sessions use `chat:{user_id}:{poem_id}:{session_id}` (implemented separately in `graph/nodes/tutor.py`).
+  - FastAPI + user-scoped repositories verify `(user_id, poem_id)` ownership before reading or resuming any LangGraph `thread_id`.
+
+### LangGraph Literary Analysis Flow (`graph/workflow.py`)
+`START -> load_and_validate -> prepare_evidence -> [Send("analyze_stanza", task)] (parallel, bounded max_concurrency) -> verify_citations -> (conditional: prepare_revision -> [Send("analyze_stanza", failed_tasks)] up to max_revisions | validate_final_output -> persist_analysis | handle_terminal_failure) -> END`.
 
 ### LangSmith Tracing
-- Configured centrally in `backend/app/core/observability.py` via environment variables (`LANGSMITH_TRACING=true`, `LANGSMITH_API_KEY`, `LANGSMITH_PROJECT`, `LANGSMITH_ENDPOINT`).
-- Every LangGraph execution and Gemini call attaches metadata tags (`user_id`, `poem_id`, `stanza_number`, `workflow_type`, `model_name`) while omitting raw document binaries or secrets from trace metadata.
+- Configured centrally in `backend/app/core/observability.py` supporting `LANGSMITH_TRACING` / `LANGCHAIN_TRACING_V2`, `LANGSMITH_API_KEY` / `LANGCHAIN_API_KEY`, `LANGSMITH_PROJECT` / `LANGCHAIN_PROJECT`, and `LANGSMITH_ENDPOINT`.
+- Tracing is optional; `scrub_sensitive_metadata` redacts passwords, bearer tokens, API keys, service-role keys, and database URLs from trace metadata.

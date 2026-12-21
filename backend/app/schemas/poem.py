@@ -183,6 +183,40 @@ class PoemEntryResponse(BaseModel):
     stanzas: list[StanzaDataSchema] = Field(default_factory=list)
 
 
+class AnalyzePoemRequest(BaseModel):
+    """Request payload for starting a grounded literary analysis workflow."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    poem_text: str | None = None
+    stanzas: list[str] | None = None
+    max_revisions: int | None = Field(default=None, ge=0, le=5)
+    max_concurrency: int | None = Field(default=None, ge=1, le=16)
+
+
+class AnalyzeStartResponse(BaseModel):
+    """Response returned when an analysis or resume job is queued."""
+
+    poem_id: UUID
+    analysis_version_id: UUID
+    run_id: UUID
+    thread_id: str
+    status: WorkflowStatus
+    workflow_status: str
+
+
+class AnalysisStatusResponse(BaseModel):
+    """Status summary for a poem's latest analysis workflow without exposing checkpoints."""
+
+    poem_id: UUID
+    poem_status: PoemStatus
+    active_analysis_version_id: UUID | None = None
+    latest_run: "WorkflowRunRecord | None" = None
+    latest_version: "AnalysisVersionRecord | None" = None
+    workflow_status: str | None = None
+    verification_summary: dict[str, Any] | None = None
+
+
 # ---------------------------------------------------------------------------
 # Persistence & workflow models (no client-supplied user_id allowed)
 # ---------------------------------------------------------------------------

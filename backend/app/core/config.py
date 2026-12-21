@@ -40,9 +40,16 @@ class Settings(BaseModel):
         default_factory=lambda: ["Authorization", "Content-Type"]
     )
 
-    # Gemini (used in upcoming LangChain/LangGraph modules)
+    # Gemini (used in LangChain/LangGraph modules)
     gemini_api_key: str | None = Field(default=None, repr=False)
     gemini_model: str = "gemini-2.5-flash"
+
+    # Literary Analysis LangGraph configuration
+    analysis_max_revisions: int = Field(default=2, ge=0, le=5)
+    analysis_max_concurrency: int = Field(default=4, ge=1, le=16)
+    analysis_passages_per_stanza: int = Field(default=8, ge=1, le=30)
+    analysis_llm_timeout_seconds: float = Field(default=60.0, gt=0.0)
+    analysis_llm_max_retries: int = Field(default=2, ge=0, le=5)
 
     # Supabase (used in auth, storage, and repository modules)
     supabase_url: str | None = None
@@ -57,11 +64,14 @@ class Settings(BaseModel):
     document_recovery_stale_seconds: int = Field(default=300, gt=0)
     document_recovery_batch_limit: int = Field(default=50, ge=1, le=200)
 
-    # LangSmith (used in upcoming observability & LangGraph modules)
+    # LangSmith (supports both LANGSMITH_* and LANGCHAIN_* conventions)
     langsmith_tracing: bool = False
     langsmith_api_key: str | None = Field(default=None, repr=False)
     langsmith_project: str = "poems-literary-backend"
     langsmith_endpoint: str = "https://api.smith.langchain.com"
+    langchain_tracing_v2: bool = False
+    langchain_api_key: str | None = Field(default=None, repr=False)
+    langchain_project: str | None = None
 
     def __init__(
         self,
@@ -100,6 +110,8 @@ class Settings(BaseModel):
         "supabase_jwt_secret",
         "supabase_db_url",
         "langsmith_api_key",
+        "langchain_api_key",
+        "langchain_project",
         mode="before",
     )
     @classmethod
@@ -169,12 +181,24 @@ class Settings(BaseModel):
         )
 
     @property
+    def effective_langsmith_api_key(self) -> str | None:
+        return self.langsmith_api_key or self.langchain_api_key
+
+    @property
+    def effective_langsmith_project(self) -> str:
+        return self.langchain_project or self.langsmith_project
+
+    @property
     def langsmith_enabled(self) -> bool:
         return bool(
-            self.langsmith_tracing
-            and self.langsmith_api_key
-            and self.langsmith_api_key.strip()
+            (self.langsmith_tracing or self.langchain_tracing_v2)
+            and self.effective_langsmith_api_key
+            and self.effective_langsmith_api_key.strip()
         )
+
+    @property
+    def postgres_checkpoint_configured(self) -> bool:
+        return bool(self.supabase_db_url and self.supabase_db_url.strip())
 
 
 @lru_cache(maxsize=1)

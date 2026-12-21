@@ -12,6 +12,7 @@ def test_migration_files_exist_in_expected_order() -> None:
         "0003_visual_assets_and_chat.sql",
         "0004_rls_policies.sql",
         "0005_storage_poem_sources_policies.sql",
+        "0006_atomic_analysis_commit_rpc.sql",
     ]
 
 

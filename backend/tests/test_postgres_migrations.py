@@ -664,15 +664,18 @@ def test_postgres_anon_role_blocked_from_protected_tables(pg_cluster) -> None:
 def test_postgres_langgraph_schema_inaccessible_to_app_roles(pg_cluster) -> None:
     with pg_cluster.cursor() as cur:
         cur.execute(
-            "CREATE TABLE IF NOT EXISTS langgraph.checkpoints (thread_id text PRIMARY KEY);"
+            "CREATE TABLE IF NOT EXISTS langgraph._rls_probe (thread_id text PRIMARY KEY);"
         )
         pg_cluster.commit()
 
         for role in ("authenticated", "anon"):
             cur.execute(f"SET LOCAL ROLE {role};")
             with pytest.raises(pg_errors.InsufficientPrivilege):
-                cur.execute("SELECT * FROM langgraph.checkpoints;")
+                cur.execute("SELECT * FROM langgraph._rls_probe;")
             pg_cluster.rollback()
+
+        cur.execute("DROP TABLE IF EXISTS langgraph._rls_probe;")
+        pg_cluster.commit()
 
 
 def test_postgres_migrations_are_idempotent_on_rerun(pg_cluster) -> None:
@@ -787,5 +790,238 @@ def test_postgres_storage_bucket_is_private_and_rls_enforced(pg_cluster) -> None
         cur.execute("DELETE FROM storage.objects WHERE name = %s;", (obj_a,))
         assert cur.rowcount == 1
         pg_cluster.commit()
+
+
+def test_postgres_atomic_commit_rpc_rollback_and_idempotency(pg_cluster) -> None:
+    """Verify migration 0006 commits atomically, rolls back on constraint errors, and is idempotent."""
+    import json
+
+    user_a = str(uuid4())
+    user_b = str(uuid4())
+    with pg_cluster.cursor() as cur:
+        _seed_user(cur, user_a)
+        _seed_user(cur, user_b)
+        poem_id = _seed_poem(cur, user_a)
+        doc_id = _seed_document(cur, user_a, poem_id, "doc1.pdf")
+        passage_id = str(uuid4())
+        cur.execute(
+            """
+            INSERT INTO public.document_passages
+                (id, user_id, document_id, poem_id, filename, page_number, paragraph_index, char_start, char_end, passage_text)
+            VALUES (%s, %s, %s, %s, 'doc1.pdf', 1, 1, 0, 21, 'lovely, dark and deep');
+            """,
+            (passage_id, user_a, doc_id, poem_id),
+        )
+
+        ver_id = str(uuid4())
+        cur.execute(
+            """
+            INSERT INTO public.analysis_versions (id, user_id, poem_id, version_number, status)
+            VALUES (%s, %s, %s, 1, 'running');
+            """,
+            (ver_id, user_a, poem_id),
+        )
+        pg_cluster.commit()
+
+        metadata_json = json.dumps(
+            {
+                "form": "Quatrain",
+                "meter": "Iambic",
+                "rhymePattern": "AABA",
+                "canonicalSource": "doc1.pdf",
+                "openingLines": ["Whose woods these are I think I know."],
+                "summary": "Atomic test summary.",
+                "textualVariants": [],
+            }
+        )
+        bad_stanzas_json = json.dumps(
+            [
+                {
+                    "number": 1,
+                    "id": "stanza-1",
+                    "heading": "Stanza 1",
+                    "rhymeScheme": "AABA",
+                    "lineRange": "Lines 1-1",
+                    "introduction": "Intro",
+                    "paraphrase": "Para",
+                    "atmosphere": "Quiet",
+                    "connections": "Conn",
+                    "takeaways": ["Takeaway 1"],
+                    "suggestedQuestions": ["Question 1?"],
+                    "lines": [
+                        {
+                            "lineNumber": 1,
+                            "text": "Whose woods these are I think I know.",
+                            "explanation": "Speaker pauses.",
+                            "evidenceStatus": "directly_supported",
+                            "citations": [
+                                {
+                                    "documentId": doc_id,
+                                    "passageId": passage_id,
+                                    "filename": "doc1.pdf",
+                                    "pageNumber": 1,
+                                    "paragraphIndex": 1,
+                                    "quotedExcerpt": "lovely, dark and deep",
+                                    "evidenceStatus": "directly_supported",
+                                    "confidence": 0.95,
+                                },
+                                {
+                                    # Missing passage_id / filename while directly_supported -> CheckViolation!
+                                    "evidenceStatus": "directly_supported",
+                                    "quotedExcerpt": "",
+                                },
+                            ],
+                        }
+                    ],
+                    "vocabulary": [],
+                    "literaryDevices": [],
+                    "imagery": [],
+                    "themeDetails": [],
+                    "literalVsInterpretation": {
+                        "literalFacts": ["Fact"],
+                        "interpretations": [],
+                    },
+                }
+            ]
+        )
+
+        # Bad citation inside RPC rolls back the entire transaction (zero stanzas/lines inserted)
+        cur.execute("SET LOCAL ROLE authenticated;")
+        cur.execute("SELECT set_config('request.jwt.claim.sub', %s, true);", (user_a,))
+        with pytest.raises(pg_errors.CheckViolation):
+            cur.execute(
+                "SELECT public.commit_poem_analysis(%s::uuid, %s::uuid, %s::jsonb, %s::jsonb);",
+                (poem_id, ver_id, metadata_json, bad_stanzas_json),
+            )
+        pg_cluster.rollback()
+
+        cur.execute(
+            "SELECT COUNT(*) FROM public.poem_stanzas WHERE analysis_version_id = %s;",
+            (ver_id,),
+        )
+        assert cur.fetchone()[0] == 0
+
+        # Valid RPC payload commits everything in one transaction
+        valid_stanzas_json = json.dumps(
+            [
+                {
+                    "number": 1,
+                    "id": "stanza-1",
+                    "heading": "Stanza 1",
+                    "rhymeScheme": "AABA",
+                    "lineRange": "Lines 1-1",
+                    "introduction": "Intro",
+                    "paraphrase": "Para",
+                    "atmosphere": "Quiet",
+                    "connections": "Conn",
+                    "takeaways": ["Takeaway 1"],
+                    "suggestedQuestions": ["Question 1?"],
+                    "lines": [
+                        {
+                            "lineNumber": 1,
+                            "text": "Whose woods these are I think I know.",
+                            "explanation": "Speaker pauses.",
+                            "evidenceStatus": "directly_supported",
+                            "citations": [
+                                {
+                                    "documentId": doc_id,
+                                    "passageId": passage_id,
+                                    "filename": "doc1.pdf",
+                                    "pageNumber": 1,
+                                    "paragraphIndex": 1,
+                                    "quotedExcerpt": "lovely, dark and deep",
+                                    "evidenceStatus": "directly_supported",
+                                    "confidence": 0.95,
+                                }
+                            ],
+                        }
+                    ],
+                    "vocabulary": [],
+                    "literaryDevices": [],
+                    "imagery": [],
+                    "themeDetails": [],
+                    "literalVsInterpretation": {
+                        "literalFacts": ["Fact"],
+                        "interpretations": [],
+                    },
+                }
+            ]
+        )
+        cur.execute("SET LOCAL ROLE authenticated;")
+        cur.execute("SELECT set_config('request.jwt.claim.sub', %s, true);", (user_a,))
+        cur.execute(
+            "SELECT public.commit_poem_analysis(%s::uuid, %s::uuid, %s::jsonb, %s::jsonb);",
+            (poem_id, ver_id, metadata_json, valid_stanzas_json),
+        )
+        res = cur.fetchone()[0]
+        assert res["already_completed"] is False
+        assert res["stanza_count"] == 1
+        pg_cluster.commit()
+
+        cur.execute(
+            "SELECT status, active_analysis_version_id FROM public.poems WHERE id = %s;",
+            (poem_id,),
+        )
+        poem_state = cur.fetchone()
+        assert poem_state == ("ready", ver_id)
+
+        # Calling commit_poem_analysis again for the completed version is idempotent
+        cur.execute("SET LOCAL ROLE authenticated;")
+        cur.execute("SELECT set_config('request.jwt.claim.sub', %s, true);", (user_a,))
+        cur.execute(
+            "SELECT public.commit_poem_analysis(%s::uuid, %s::uuid, %s::jsonb, %s::jsonb);",
+            (poem_id, ver_id, metadata_json, valid_stanzas_json),
+        )
+        idem = cur.fetchone()[0]
+        assert idem["already_completed"] is True
+        assert idem["stanza_count"] == 1
+        pg_cluster.commit()
+
+
+@pytest.mark.asyncio
+async def test_postgres_langgraph_checkpointer_isolated_from_public(pg_cluster) -> None:
+    """Verify AsyncSafePostgresSaver persists checkpoints in `langgraph` schema cleanly."""
+    from app.core.config import Settings
+    from app.graph.checkpointer import make_analysis_thread_id, open_analysis_checkpointer
+
+    db_url = f"postgresql://postgres@127.0.0.1:{pg_cluster.info.port}/postgres"
+    settings = Settings(supabase_db_url=db_url)
+    thread_id = make_analysis_thread_id(
+        user_id="user-pg-check",
+        poem_id=uuid4(),
+        analysis_version_id=uuid4(),
+    )
+
+    async with open_analysis_checkpointer(settings) as saver:
+        cfg = {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}}
+        await saver.aput(
+            cfg,
+            {
+                "v": 1,
+                "id": "ckpt-1",
+                "ts": "2026-12-21T00:00:00+00:00",
+                "channel_values": {"workflow_status": "verifying", "revision_count": 1},
+                "channel_versions": {},
+                "versions_seen": {},
+                "pending_sends": [],
+            },
+            {"source": "input", "step": 1, "parents": {}},
+            {},
+        )
+        loaded = await saver.aget_tuple(cfg)
+        assert loaded is not None
+        assert loaded.checkpoint["channel_values"]["workflow_status"] == "verifying"
+
+    with pg_cluster.cursor() as cur:
+        cur.execute(
+            "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'langgraph' AND table_name = 'checkpoints';"
+        )
+        assert cur.fetchone()[0] == 1
+        cur.execute(
+            "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'checkpoints';"
+        )
+        assert cur.fetchone()[0] == 0
+        pg_cluster.rollback()
+
 
 

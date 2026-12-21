@@ -1,16 +1,17 @@
 # Poems Literary Backend (`backend/`)
 
-FastAPI + Supabase + LangGraph (upcoming) backend service extending the Next.js **Poems** application without modifying existing frontend components or the root 3D asset-processing `requirements.txt`.
+FastAPI + Supabase + LangGraph literary analysis backend extending the Next.js **Poems** application without modifying existing frontend components or the root 3D asset-processing `requirements.txt`.
 
 ---
 
 ## 1. Dependencies
 
-Install isolated backend dependencies from `backend/requirements.txt` (do **not** overwrite the root `requirements.txt`):
+Install isolated backend dependencies into `backend/.venv` from `backend/requirements.txt` (do **not** overwrite the root `requirements.txt` or `.venv`):
 
 - `fastapi`, `uvicorn[standard]`, `pydantic`, `python-dotenv`, `python-multipart`
 - `httpx` (async Supabase Auth, PostgREST, and private Storage HTTP client)
 - `pymupdf` (deterministic PDF text extraction)
+- `langgraph`, `langchain-core`, `langchain-google-genai`, `langsmith`, `langgraph-checkpoint-postgres`, `psycopg[binary]`, `psycopg-pool`
 - `psycopg2-binary`, `pytest`, `pytest-asyncio` (testing & local PostgreSQL migration validation)
 
 *(DOCX and TXT extraction use Python's standard library `zipfile`, `xml.etree.ElementTree`, and UTF-8 decoding with zip-bomb and DOCTYPE/ENTITY protections.)*
@@ -39,10 +40,17 @@ Copy `backend/.env.example` to `backend/.env` or `backend/.env.local` (`.env.loc
 | `MAX_DOCX_UNCOMPRESSED_BYTES` | No | `52428800` (50 MiB) | Uncompressed `word/document.xml` safety limit |
 | `DOCUMENT_RECOVERY_STALE_SECONDS` | No | `300` (5 min) | Age before `pending`/`parsing` documents become eligible for recovery |
 | `DOCUMENT_RECOVERY_BATCH_LIMIT` | No | `50` | Max documents processed per recovery batch |
-| `GEMINI_API_KEY` | Future modules | — | Gemini API key (LangChain/LangGraph modules) |
-| `GEMINI_MODEL` | Future modules | `gemini-2.5-flash` | Default Gemini model |
-| `LANGSMITH_TRACING` | Future modules | `false` | Enable LangSmith tracing |
-| `LANGSMITH_API_KEY` | Future modules | — | LangSmith API key |
+| `SUPABASE_DB_URL` | For Checkpointing | — | PostgreSQL connection URI (`psycopg`) used exclusively by LangGraph `AsyncSafePostgresSaver` targeting `search_path=langgraph,public` |
+| `GEMINI_API_KEY` | For Analysis | — | Google Gemini API key (`ChatGoogleGenerativeAI`) |
+| `GEMINI_MODEL` | For Analysis | `gemini-2.5-flash` | Default Gemini model |
+| `ANALYSIS_MAX_REVISIONS` | No | `2` | Maximum bounded conditional-revision cycles after citation verification failure |
+| `ANALYSIS_MAX_CONCURRENCY` | No | `4` | Maximum parallel LangGraph `Send` stanza workers (`RunnableConfig.max_concurrency`) |
+| `ANALYSIS_PASSAGES_PER_STANZA` | No | `8` | Top relevant passages selected per stanza |
+| `ANALYSIS_LLM_TIMEOUT_SECONDS` | No | `60.0` | Timeout per Gemini stanza call |
+| `ANALYSIS_LLM_MAX_RETRIES` | No | `2` | Bounded retries for Gemini transient/rate-limit errors |
+| `LANGSMITH_TRACING` | Optional | `false` | Enable LangSmith tracing (`LANGCHAIN_TRACING_V2` also supported) |
+| `LANGSMITH_API_KEY` | Optional | — | LangSmith API key (`LANGCHAIN_API_KEY` also supported) |
+| `LANGSMITH_PROJECT` | Optional | `poems-literary-backend` | LangSmith project name (`LANGCHAIN_PROJECT` also supported) |
 
 ---
 
@@ -68,6 +76,7 @@ Migrations in `backend/migrations/` (run in order `0001` through `0005` on your 
    - **No `UPDATE` policy** is created for `poem-sources`, blocking `x-upsert: true` overwrites and metadata tampering at the Storage RLS layer.
    - **No `anon` policies** are granted; anonymous access is denied.
    - Application uploads also set `x-upsert: false` and never expose public or signed download URLs.
+6. `0006_atomic_analysis_commit_rpc.sql` — `SECURITY INVOKER` PostgreSQL RPC `public.commit_poem_analysis(uuid, uuid, jsonb, jsonb)` granting `EXECUTE` to `authenticated` for atomic single-transaction persistence of `poem_stanzas`, `poem_lines`, annotation child tables, typed `literary_citations`, `analysis_versions`, and `poems.active_analysis_version_id`.
 
 The backend **never** silently creates or alters buckets at runtime; if the bucket does not exist, uploads fail cleanly with `503 Service Unavailable`.
 
@@ -103,14 +112,18 @@ All document endpoints require `Authorization: Bearer <supabase_jwt>`.
 | `GET /api/v1/documents/{document_id}` | Get document metadata and extraction status |
 | `GET /api/v1/documents/{document_id}/passages` | Get ordered extracted passages with pagination (`?limit=&offset=`) |
 | `DELETE /api/v1/documents/{document_id}` | Safely delete the Storage object first, then delete the database metadata and cascaded passages |
+| `POST /api/v1/poems/{poem_id}/analyze` | Start non-blocking LangGraph literary analysis run (`202 Accepted`), creating `analysis_versions` & `workflow_runs` and dispatching parallel stanza analysis |
+| `GET /api/v1/poems/{poem_id}/analysis/status` | Poll workflow and citation-verification status without exposing internal checkpoints |
+| `GET /api/v1/poems/{poem_id}/analysis` | Retrieve published, verified poem analysis in `PoemEntryResponse` (`content/types.ts`) shape |
+| `POST /api/v1/poems/{poem_id}/analysis/runs/{run_id}/resume` | Resume a failed or interrupted analysis workflow from its user-scoped `langgraph` checkpoint (`202 Accepted`) |
 
 ---
 
 ## 7. Automated Tests vs. Manual Testing Scope
 
-- **Local Automated Tests (NO live Supabase required)**:
+- **Local Automated Tests (NO live Supabase or Gemini required)**:
   ```powershell
-  python -m pytest -c backend/pytest.ini backend/tests -v
+  backend\.venv\Scripts\python.exe -m pytest -c backend/pytest.ini backend/tests -v
   ```
   Runs unit, API (mocked Supabase HTTP/Storage), recovery, and live disposable PostgreSQL 18 migration/RLS/storage-policy tests without touching any live Supabase project.
 - **Integration Tests Requiring a Configured Supabase Project**:

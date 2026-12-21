@@ -1,6 +1,6 @@
 # API Contract, Frontend Alignment & Integration Notes
 
-> **Status**: Planning specification only. Existing frontend files and `/api/chat` remain untouched.
+> **Status**: Modules 1–5 backend routes implemented on `http://127.0.0.1:8001`. Existing Next.js frontend files and `/api/chat` remain untouched.
 
 ---
 
@@ -17,7 +17,10 @@ All routes except `/api/v1/health` require `Authorization: Bearer <supabase_jwt>
 | `POST /api/v1/poems/{poem_id}/documents` | Upload PDF, DOCX, or TXT; retain file in private Supabase Storage; parse & index passages | Multipart file upload -> `{ document_id, filename, storage_path, parse_status, passage_count }` |
 | `GET /api/v1/poems/{poem_id}/documents` | List uploaded source documents for the poem | Response: `SourceDocument[]` |
 | `GET /api/v1/poems/{poem_id}/documents/{document_id}/download` | Generate short-lived signed URL for the retained private file | Response: `{ signed_url, expires_in }` |
-| `POST /api/v1/poems/{poem_id}/analyze` | Trigger or resume LangGraph stanza-analysis workflow (`thread_id`) | Request: `{ force_reanalyze?: boolean }` -> `{ run_id, thread_id, status }` |
+| `POST /api/v1/poems/{poem_id}/analyze` | Queue asynchronous LangGraph literary analysis run (`202 Accepted`) | Request: `{ poem_text?, stanzas?, max_revisions?, max_concurrency? }` -> `AnalyzeStartResponse` |
+| `GET /api/v1/poems/{poem_id}/analysis/status` | Poll active/latest analysis workflow and verification summary | Response: `AnalysisStatusResponse` |
+| `GET /api/v1/poems/{poem_id}/analysis` | Retrieve published, verified poem entry matching `PoemEntry` | Response: `PoemEntryResponse` |
+| `POST /api/v1/poems/{poem_id}/analysis/runs/{run_id}/resume` | Resume failed/interrupted run from `langgraph` checkpoint (`202 Accepted`) | Response: `AnalyzeStartResponse` |
 | `POST /api/v1/chat` | Send a grounded tutor question using LangGraph checkpointed state | Request matches existing `/api/chat` (`{ poemSlug, stanza, messages, threadId? }`) -> Response: `{ reply, model, threadId, citations[] }` |
 | `GET /api/v1/chat/{thread_id}/history` | Retrieve persisted conversation turns & citations for a user-owned thread | Response: `{ threadId, messages[] }` |
 

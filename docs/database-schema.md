@@ -1,6 +1,6 @@
 # Database, Storage & Checkpoint Schema Design
 
-> **Status**: Version-controlled SQL migrations prepared under `backend/migrations/` (`0001`–`0004`). Not yet applied to the live Supabase project.
+> **Status**: Version-controlled SQL migrations `0001`–`0006` prepared under `backend/migrations/` (validated locally against PostgreSQL 18; not yet applied to live Supabase).
 
 ---
 
@@ -119,6 +119,8 @@ Structured traceability linking any literary explanation or chat message to `doc
 
 ---
 
-## 5. LangGraph Checkpoint Schema (`langgraph` schema — Separate from Final Saved Analysis)
+## 5. LangGraph Checkpoint Schema (`langgraph` schema — Separate from Final Saved Analysis) & Atomic Commit RPC (`0006`)
 
-`0001_initial_core_tables.sql` creates the isolated `langgraph` schema (`CREATE SCHEMA IF NOT EXISTS langgraph;`). `langgraph-checkpoint-postgres` (`AsyncPostgresSaver.setup()`) manages its checkpoint tables inside `langgraph` when the agent layer is implemented, strictly separate from final verified poem analyses in `public`.
+`0001_initial_core_tables.sql` creates the isolated `langgraph` schema (`CREATE SCHEMA IF NOT EXISTS langgraph;`). `AsyncSafePostgresSaver` (`backend/app/graph/checkpointer.py`) connects with `options=-c%20search_path%3Dlanggraph,public` and initializes LangGraph checkpoint tables strictly inside `langgraph`, isolated from `public` analysis tables.
+
+For publishing finalized literary analyses, `0006_atomic_analysis_commit_rpc.sql` provides `public.commit_poem_analysis(uuid, uuid, jsonb, jsonb)` (`SECURITY INVOKER`, granted to `authenticated`), writing stanzas, lines, annotation rows, typed `literary_citations`, `analysis_versions.status='completed'`, and `poems.active_analysis_version_id` in one atomic PostgreSQL transaction with idempotent re-entry if the target version is already completed.

@@ -26,17 +26,28 @@ from app.schemas.poem import (
     AnalysisVersionStatus,
     GeneratedImageAssetCreate,
     GeneratedImageAssetRecord,
+    InterpretationClaimSchema,
+    LineExplanationSchema,
+    LiteraryDeviceSchema,
+    LiteralVsInterpretationSchema,
     PoemCreate,
+    PoemEntryResponse,
+    PoemMetadataSchema,
     PoemRecord,
     PoemStatus,
+    SensoryDetailSchema,
     StanzaDataSchema,
     StanzaScenePlanCreate,
     StanzaScenePlanRecord,
+    TextualVariantSchema,
+    ThemeDetailSchema,
     VisualBibleCreate,
     VisualBibleRecord,
+    VocabularyItemSchema,
     WorkflowRunCreate,
     WorkflowRunRecord,
     WorkflowStatus,
+    WorkflowType,
 )
 from app.services.supabase_client import SupabaseAdminClient, SupabaseUserClient
 
@@ -288,6 +299,16 @@ class UserScopedRepository:
             if not isinstance(deleted, list) or not deleted:
                 raise RepositoryNotFoundError(f"Record not found in {table}.")
 
+    async def _rpc(self, fn_name: str, payload: dict[str, Any]) -> Any:
+        async with self._client.create_http_client() as http:
+            response = await http.post(
+                f"/rest/v1/rpc/{fn_name}",
+                json=_sanitize_json(payload),
+            )
+        if response.status_code >= 400:
+            self._handle_error_response(response.status_code, response.text)
+        return response.json() if response.content else None
+
 
 # ---------------------------------------------------------------------------
 # Repository Interfaces
@@ -429,6 +450,34 @@ class AnalysisRepositoryInterface(ABC):
         analysis_version_id: UUID,
         stanza: StanzaDataSchema,
     ) -> dict[str, Any]: ...
+
+    @abstractmethod
+    async def get_next_version_number(self, poem_id: UUID) -> int: ...
+
+    @abstractmethod
+    async def get_workflow_run(self, run_id: UUID) -> WorkflowRunRecord: ...
+
+    @abstractmethod
+    async def get_latest_workflow_run_for_poem(
+        self,
+        poem_id: UUID,
+        workflow_type: WorkflowType = "poem_analysis",
+    ) -> WorkflowRunRecord | None: ...
+
+    @abstractmethod
+    async def commit_analysis_atomically(
+        self,
+        *,
+        poem_id: UUID,
+        analysis_version_id: UUID,
+        metadata: PoemMetadataSchema,
+        stanzas: list[StanzaDataSchema],
+        opening_lines: list[str] | None = None,
+        summary: str = "",
+    ) -> dict[str, Any]: ...
+
+    @abstractmethod
+    async def get_published_poem_entry(self, poem_id: UUID) -> PoemEntryResponse: ...
 
 
 class VisualAssetRepositoryInterface(ABC):
@@ -863,6 +912,289 @@ class UserAnalysisRepository(UserScopedRepository, AnalysisRepositoryInterface):
             raise
 
         return saved_stanza
+
+    async def get_next_version_number(self, poem_id: UUID) -> int:
+        versions = await self.list_analysis_versions(poem_id)
+        if not versions:
+            return 1
+        return max(v.version_number for v in versions) + 1
+
+    async def get_workflow_run(self, run_id: UUID) -> WorkflowRunRecord:
+        row = await self._select_one("workflow_runs", filters={"id": f"eq.{run_id}"})
+        return WorkflowRunRecord.model_validate(row)
+
+    async def get_latest_workflow_run_for_poem(
+        self,
+        poem_id: UUID,
+        workflow_type: WorkflowType = "poem_analysis",
+    ) -> WorkflowRunRecord | None:
+        rows = await self._select(
+            "workflow_runs",
+            filters={
+                "poem_id": f"eq.{poem_id}",
+                "workflow_type": f"eq.{workflow_type}",
+            },
+            order="created_at.desc",
+            limit=1,
+        )
+        if not rows:
+            return None
+        return WorkflowRunRecord.model_validate(rows[0])
+
+    async def commit_analysis_atomically(
+        self,
+        *,
+        poem_id: UUID,
+        analysis_version_id: UUID,
+        metadata: PoemMetadataSchema,
+        stanzas: list[StanzaDataSchema],
+        opening_lines: list[str] | None = None,
+        summary: str = "",
+    ) -> dict[str, Any]:
+        """Commit a verified poem analysis in one atomic PostgreSQL transaction via RPC."""
+        meta_payload = metadata.model_dump(by_alias=True)
+        if opening_lines is not None:
+            meta_payload["openingLines"] = opening_lines
+        if summary:
+            meta_payload["summary"] = summary
+        stanzas_payload = [stanza.model_dump(by_alias=True) for stanza in stanzas]
+        result = await self._rpc(
+            "commit_poem_analysis",
+            {
+                "p_poem_id": poem_id,
+                "p_analysis_version_id": analysis_version_id,
+                "p_metadata": meta_payload,
+                "p_stanzas": stanzas_payload,
+            },
+        )
+        return result if isinstance(result, dict) else {"result": result}
+
+    @staticmethod
+    def _row_to_source_citation(row: dict[str, Any]) -> SourceCitation:
+        return SourceCitation(
+            document_id=row.get("document_id"),
+            passage_id=row.get("passage_id"),
+            filename=row.get("source_filename"),
+            page_number=row.get("page_number"),
+            paragraph_index=row.get("paragraph_index"),
+            quoted_excerpt=row.get("quoted_excerpt"),
+            evidence_status=row["evidence_status"],
+            confidence=row.get("confidence"),
+        )
+
+    async def get_published_poem_entry(self, poem_id: UUID) -> PoemEntryResponse:
+        poem_row = await self._select_one("poems", filters={"id": f"eq.{poem_id}"})
+        poem = PoemRecord.model_validate(poem_row)
+        if poem.active_analysis_version_id is None:
+            raise RepositoryNotFoundError(
+                "No verified analysis has been published for this poem yet."
+            )
+        version_id = poem.active_analysis_version_id
+
+        stanza_rows = await self._select(
+            "poem_stanzas",
+            filters={
+                "poem_id": f"eq.{poem_id}",
+                "analysis_version_id": f"eq.{version_id}",
+            },
+            order="stanza_number.asc",
+        )
+        line_rows = await self._select(
+            "poem_lines",
+            filters={
+                "poem_id": f"eq.{poem_id}",
+                "analysis_version_id": f"eq.{version_id}",
+            },
+            order="line_number.asc",
+        )
+        vocab_rows = await self._select(
+            "stanza_vocabulary",
+            filters={"poem_id": f"eq.{poem_id}"},
+            order="sort_order.asc",
+        )
+        device_rows = await self._select(
+            "stanza_literary_devices",
+            filters={"poem_id": f"eq.{poem_id}"},
+            order="sort_order.asc",
+        )
+        sensory_rows = await self._select(
+            "stanza_sensory_details",
+            filters={"poem_id": f"eq.{poem_id}"},
+            order="sort_order.asc",
+        )
+        theme_rows = await self._select(
+            "stanza_themes",
+            filters={"poem_id": f"eq.{poem_id}"},
+            order="sort_order.asc",
+        )
+        interp_rows = await self._select(
+            "stanza_interpretations",
+            filters={"poem_id": f"eq.{poem_id}"},
+            order="sort_order.asc",
+        )
+        citation_rows = await self._select(
+            "literary_citations",
+            filters={
+                "poem_id": f"eq.{poem_id}",
+                "analysis_version_id": f"eq.{version_id}",
+            },
+        )
+
+        citations_by_target: dict[tuple[str, str], list[SourceCitation]] = {}
+        fk_columns = (
+            ("poem_line", "line_id"),
+            ("stanza_vocabulary", "vocabulary_id"),
+            ("stanza_literary_device", "literary_device_id"),
+            ("stanza_sensory_detail", "sensory_detail_id"),
+            ("stanza_theme", "theme_id"),
+            ("stanza_interpretation", "interpretation_id"),
+        )
+        for crow in citation_rows:
+            cit = self._row_to_source_citation(crow)
+            for kind, col in fk_columns:
+                tid = crow.get(col)
+                if tid:
+                    citations_by_target.setdefault((kind, str(tid)), []).append(cit)
+                    break
+
+        stanzas: list[StanzaDataSchema] = []
+        for srow in stanza_rows:
+            sid = str(srow["id"])
+            s_lines = [
+                LineExplanationSchema(
+                    line_number=lr["line_number"],
+                    text=lr["line_text"],
+                    explanation=lr["explanation"],
+                    source=lr.get("source_summary") or "",
+                    evidence_status=lr["evidence_status"],
+                    citations=citations_by_target.get(("poem_line", str(lr["id"])), []),
+                )
+                for lr in line_rows
+                if str(lr["stanza_id"]) == sid
+            ]
+            s_vocab = [
+                VocabularyItemSchema(
+                    term=vr["term"],
+                    definition=vr["definition"],
+                    source=vr.get("source_summary") or "",
+                    evidence_status=vr["evidence_status"],
+                    citations=citations_by_target.get(
+                        ("stanza_vocabulary", str(vr["id"])), []
+                    ),
+                )
+                for vr in vocab_rows
+                if str(vr["stanza_id"]) == sid
+            ]
+            s_devices = [
+                LiteraryDeviceSchema(
+                    name=dr["device_name"],
+                    evidence=dr["evidence_quote"],
+                    effect=dr["effect"],
+                    source=dr.get("source_summary") or "",
+                    evidence_status=dr["evidence_status"],
+                    citations=citations_by_target.get(
+                        ("stanza_literary_device", str(dr["id"])), []
+                    ),
+                )
+                for dr in device_rows
+                if str(dr["stanza_id"]) == sid
+            ]
+            s_imagery = [
+                SensoryDetailSchema(
+                    sense=ir["sense"],
+                    quote=ir["quote"],
+                    note=ir["note"],
+                    source=ir.get("source_summary") or "",
+                    evidence_status=ir["evidence_status"],
+                    citations=citations_by_target.get(
+                        ("stanza_sensory_detail", str(ir["id"])), []
+                    ),
+                )
+                for ir in sensory_rows
+                if str(ir["stanza_id"]) == sid
+            ]
+            s_theme_details = [
+                ThemeDetailSchema(
+                    theme=tr["theme_name"],
+                    rationale=tr.get("rationale") or "",
+                    source=tr.get("source_summary") or "",
+                    evidence_status=tr["evidence_status"],
+                    citations=citations_by_target.get(("stanza_theme", str(tr["id"])), []),
+                )
+                for tr in theme_rows
+                if str(tr["stanza_id"]) == sid
+            ]
+            literal_facts = [
+                ir["claim"]
+                for ir in interp_rows
+                if str(ir["stanza_id"]) == sid and ir["kind"] == "literal_fact"
+            ]
+            interpretations = [
+                InterpretationClaimSchema(
+                    claim=ir["claim"],
+                    note=ir.get("note") or "",
+                    source=ir.get("source_summary") or "",
+                    evidence_status=ir["evidence_status"],
+                    citations=citations_by_target.get(
+                        ("stanza_interpretation", str(ir["id"])), []
+                    ),
+                )
+                for ir in interp_rows
+                if str(ir["stanza_id"]) == sid and ir["kind"] == "interpretation"
+            ]
+            stanzas.append(
+                StanzaDataSchema(
+                    number=srow["stanza_number"],
+                    id=srow["stanza_slug"],
+                    heading=srow["heading"],
+                    rhyme_scheme=srow.get("rhyme_scheme") or "",
+                    line_range=srow.get("line_range") or "",
+                    introduction=srow.get("introduction") or "",
+                    paraphrase=srow.get("paraphrase") or "",
+                    lines=s_lines,
+                    vocabulary=s_vocab,
+                    literary_devices=s_devices,
+                    imagery=s_imagery,
+                    themes=[t.theme for t in s_theme_details],
+                    theme_details=s_theme_details,
+                    literal_vs_interpretation=LiteralVsInterpretationSchema(
+                        literal_facts=literal_facts,
+                        interpretations=interpretations,
+                    ),
+                    atmosphere=srow.get("atmosphere") or "",
+                    connections=srow.get("connections") or "",
+                    takeaways=list(srow.get("takeaways") or []),
+                    suggested_questions=list(srow.get("suggested_questions") or []),
+                )
+            )
+
+        metadata = PoemMetadataSchema(
+            title=poem.title,
+            author=poem.author,
+            written_year=poem.written_year,
+            written_location=poem.written_location or "",
+            published_first=poem.published_first or "",
+            collection=poem.collection or "",
+            form=poem.form or "",
+            meter=poem.meter or "",
+            rhyme_pattern=poem.rhyme_pattern or "",
+            canonical_source=poem.canonical_source or "",
+            textual_variants=[
+                TextualVariantSchema.model_validate(v)
+                for v in (poem.textual_variants or [])
+            ],
+            artistic_continuity_note=poem.artistic_continuity_note or "",
+        )
+        return PoemEntryResponse(
+            id=poem.id,
+            slug=poem.slug,
+            route_path=f"/{poem.slug}",
+            manifest_url=poem.manifest_url,
+            opening_lines=poem.opening_lines,
+            summary=poem.summary,
+            metadata=metadata,
+            stanzas=stanzas,
+        )
 
     async def _persist_stanza_children(
         self,
