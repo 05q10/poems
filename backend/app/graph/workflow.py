@@ -1,5 +1,6 @@
 from contextlib import AsyncExitStack
 from datetime import datetime, timezone
+import logging
 from typing import Any, Awaitable, Callable
 from uuid import UUID
 
@@ -34,6 +35,7 @@ from app.graph.nodes.stanza_analyzer import (
     GeminiStanzaAnalyzerLLM,
     StanzaAnalyzerLLM,
     analyze_stanza_worker,
+    sanitize_provider_error_message,
 )
 from app.graph.state import AnalysisGraphState, StanzaTaskInput
 from app.schemas.auth import AuthenticatedUser
@@ -46,12 +48,15 @@ from app.schemas.poem import (
 )
 
 
+logger = logging.getLogger(__name__)
+
+
 class WorkflowConflictError(Exception):
     """Raised when an analysis run is already active or already completed."""
 
 
 def _sanitize_error_message(message: str) -> str:
-    return message.strip()[:400]
+    return sanitize_provider_error_message(message, max_length=400)
 
 
 def _make_stanza_task(
@@ -106,6 +111,20 @@ def _route_after_evidence(state: AnalysisGraphState) -> str | list[Send]:
         )
         for stanza_num in sorted(stanza_inputs.keys())
     ]
+
+
+def _route_after_analyze(state: AnalysisGraphState) -> str:
+    """Ensure API/model/output failures terminate cleanly instead of entering citation verification."""
+    stanza_inputs = state.get("stanza_inputs") or {}
+    stanza_results = state.get("stanza_results") or {}
+    if not stanza_results or len(stanza_results) < len(stanza_inputs):
+        return "handle_terminal_failure"
+
+    for result in stanza_results.values():
+        if not result or result.get("status") != "analyzed" or not result.get("raw_output"):
+            return "handle_terminal_failure"
+
+    return "verify_citations"
 
 
 def _route_after_verification(state: AnalysisGraphState) -> str:
@@ -202,6 +221,10 @@ def build_analysis_graph(
             settings=settings,
             analyzer_llm=analyzer_llm,
         )
+
+    async def collect_stanza_results(state: AnalysisGraphState) -> dict[str, Any]:
+        """Barrier node joining parallel Send branches before routing API errors vs verification."""
+        return {}
 
     async def verify_citations(state: AnalysisGraphState) -> dict[str, Any]:
         run_id = state.get("workflow_run_id")
@@ -362,8 +385,15 @@ def build_analysis_graph(
                 }
 
     async def handle_terminal_failure(state: AnalysisGraphState) -> dict[str, Any]:
+        stanza_results = state.get("stanza_results") or {}
+        has_api_or_model_error = any(
+            (res or {}).get("status") == "error" for res in stanza_results.values()
+        )
         current_status = state.get("workflow_status")
-        if current_status in ("verifying", "analyzing", "revising"):
+
+        if has_api_or_model_error:
+            terminal_status = "failed"
+        elif current_status in ("verifying",):
             terminal_status = "verification_failed"
         elif current_status in (
             "insufficient_sources",
@@ -389,6 +419,14 @@ def build_analysis_graph(
             )
 
         summary_error = _sanitize_error_message("; ".join(error_messages) or terminal_status)
+        logger.error(
+            "Analysis workflow terminated without publishing "
+            "(poem_id=%s, version_id=%s, status=%s, detail=%s)",
+            state.get("poem_id"),
+            state.get("analysis_version_id"),
+            terminal_status,
+            summary_error,
+        )
 
         version_id_str = state.get("analysis_version_id")
         poem_id_str = state.get("poem_id")
@@ -423,6 +461,7 @@ def build_analysis_graph(
     builder.add_node("load_and_validate", load_and_validate)
     builder.add_node("prepare_evidence", prepare_evidence)
     builder.add_node("analyze_stanza", analyze_stanza)
+    builder.add_node("collect_stanza_results", collect_stanza_results)
     builder.add_node("verify_citations", verify_citations)
     builder.add_node("prepare_revision", prepare_revision)
     builder.add_node("validate_final_output", validate_final_output)
@@ -442,7 +481,15 @@ def build_analysis_graph(
         "prepare_evidence",
         _route_after_evidence,
     )
-    builder.add_edge("analyze_stanza", "verify_citations")
+    builder.add_edge("analyze_stanza", "collect_stanza_results")
+    builder.add_conditional_edges(
+        "collect_stanza_results",
+        _route_after_analyze,
+        {
+            "verify_citations": "verify_citations",
+            "handle_terminal_failure": "handle_terminal_failure",
+        },
+    )
     builder.add_conditional_edges(
         "verify_citations",
         _route_after_verification,

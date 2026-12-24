@@ -426,6 +426,7 @@ def _setup_fixture_env(
     analysis_repo.poem_repo = poem_repo
 
     settings = Settings(
+        _env_file=None,
         gemini_api_key="test-gemini-key",
         langchain_tracing_v2=False,
         langsmith_tracing=False,
@@ -575,8 +576,9 @@ async def test_parallel_send_orders_stanzas_and_isolates_single_stanza_failure()
     assert final_state["stanza_results"][1]["status"] == "analyzed"
     assert final_state["stanza_results"][3]["status"] == "analyzed"
     assert final_state["stanza_results"][2]["status"] == "error"
-    assert final_state["failed_stanza_numbers"] == [2]
-    assert final_state["workflow_status"] == "verification_failed"
+    assert final_state["failed_stanza_numbers"] == []
+    assert final_state["verification_findings"] == {}
+    assert final_state["workflow_status"] == "failed"
     assert analysis_repo.commits == []
 
 
@@ -722,13 +724,203 @@ async def test_gemini_api_rate_limit_and_retry_exhaustion() -> None:
 
     fake_client = RateLimitedClient()
     llm = GeminiStanzaAnalyzerLLM(settings, structured_llm=fake_client)
-    with pytest.raises(GeminiAnalysisError, match="Gemini analysis failed"):
+    with pytest.raises(GeminiAnalysisError, match="rate_limit, status=429") as exc_info:
         await llm.analyze_stanza(
             system_prompt="sys",
             user_prompt="usr",
             stanza_number=1,
         )
     assert fake_client.calls == 3
+    assert exc_info.value.retryable is True
+    assert exc_info.value.status_code == 429
+    assert exc_info.value.error_category == "rate_limit"
+
+
+@pytest.mark.asyncio
+async def test_non_retryable_invalid_request_terminates_without_citation_revision(caplog) -> None:
+    class GoogleInvalidRequestError(Exception):
+        def __init__(self, message: str, status_code: int = 400) -> None:
+            super().__init__(message)
+            self.status_code = status_code
+
+    pid, _, _, _, _, _, poem_repo, doc_repo, analysis_repo, settings = _setup_fixture_env()
+    settings = settings.model_copy(
+        update={"analysis_llm_max_retries": 2, "analysis_max_revisions": 2}
+    )
+
+    class FailingModelClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def ainvoke(self, messages):
+            self.calls += 1
+            raise GoogleInvalidRequestError(
+                "400 INVALID_ARGUMENT: Invalid model resource name", status_code=400
+            )
+
+    fake_client = FailingModelClient()
+    llm = GeminiStanzaAnalyzerLLM(settings, structured_llm=fake_client)
+    ver = await analysis_repo.create_analysis_version(
+        AnalysisVersionCreate(poem_id=pid, version_number=1)
+    )
+    graph = build_analysis_graph(
+        settings=settings,
+        poem_repo=poem_repo,
+        doc_repo=doc_repo,
+        analysis_repo=analysis_repo,
+        analyzer_llm=llm,
+    )
+    with caplog.at_level("WARNING"):
+        final_state = await graph.ainvoke(
+            build_initial_analysis_state(
+                user_id=USER_A,
+                poem_id=pid,
+                analysis_version_id=ver.id,
+                workflow_run_id=uuid4(),
+                thread_id=make_analysis_thread_id(
+                    user_id=USER_A, poem_id=pid, analysis_version_id=ver.id
+                ),
+                stanzas=["Line one"],
+                max_revisions=2,
+            )
+        )
+
+    assert fake_client.calls == 1
+    assert final_state["revision_count"] == 0
+    assert final_state["workflow_status"] == "failed"
+    assert final_state["verification_passed"] is False
+    assert final_state["verification_findings"] == {}
+    assert final_state["failed_stanza_numbers"] == []
+    assert analysis_repo.commits == []
+    assert poem_repo.poems[pid].active_analysis_version_id is None
+    saved_ver = await analysis_repo.get_analysis_version(ver.id)
+    assert saved_ver.status == "failed"
+    assert "invalid_request" in (saved_ver.error_message or "")
+    assert "status=400" in (saved_ver.error_message or "")
+    assert "invalid_request" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_auth_and_permission_errors_skip_revision_and_scrub_secrets(caplog) -> None:
+    class GoogleAuthenticationError(Exception):
+        status_code = 401
+
+    class GooglePermissionDeniedError(Exception):
+        status_code = 403
+
+    for exc_cls, expected_cat, expected_code in [
+        (GoogleAuthenticationError, "authentication_failed", 401),
+        (GooglePermissionDeniedError, "permission_denied", 403),
+    ]:
+        pid, _, _, _, _, _, poem_repo, doc_repo, analysis_repo, settings = _setup_fixture_env()
+        settings = settings.model_copy(
+            update={"analysis_llm_max_retries": 2, "analysis_max_revisions": 2}
+        )
+
+        class AuthFailClient:
+            def __init__(self, err) -> None:
+                self.err = err
+                self.calls = 0
+
+            async def ainvoke(self, messages):
+                self.calls += 1
+                raise self.err(
+                    "Auth failed with key=AIzaSySecretKey1234567890ABCDEF and Bearer jwt-secret-tok"
+                )
+
+        fake_client = AuthFailClient(exc_cls)
+        llm = GeminiStanzaAnalyzerLLM(settings, structured_llm=fake_client)
+        ver = await analysis_repo.create_analysis_version(
+            AnalysisVersionCreate(poem_id=pid, version_number=1)
+        )
+        graph = build_analysis_graph(
+            settings=settings,
+            poem_repo=poem_repo,
+            doc_repo=doc_repo,
+            analysis_repo=analysis_repo,
+            analyzer_llm=llm,
+        )
+        caplog.clear()
+        with caplog.at_level("ERROR"):
+            final_state = await graph.ainvoke(
+                build_initial_analysis_state(
+                    user_id=USER_A,
+                    poem_id=pid,
+                    analysis_version_id=ver.id,
+                    workflow_run_id=uuid4(),
+                    thread_id=make_analysis_thread_id(
+                        user_id=USER_A, poem_id=pid, analysis_version_id=ver.id
+                    ),
+                    stanzas=["Line one"],
+                    max_revisions=2,
+                )
+            )
+
+        assert fake_client.calls == 1
+        assert final_state["revision_count"] == 0
+        assert final_state["workflow_status"] == "failed"
+        assert final_state["verification_findings"] == {}
+        assert final_state["failed_stanza_numbers"] == []
+        assert analysis_repo.commits == []
+        saved_ver = await analysis_repo.get_analysis_version(ver.id)
+        assert expected_cat in (saved_ver.error_message or "")
+        assert f"status={expected_code}" in (saved_ver.error_message or "")
+        assert "AIzaSySecretKey" not in (saved_ver.error_message or "")
+        assert "jwt-secret-tok" not in (saved_ver.error_message or "")
+        assert "AIzaSySecretKey" not in caplog.text
+        assert "jwt-secret-tok" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_transient_api_exhaustion_stops_without_citation_revision_or_commit() -> None:
+    class GoogleRateLimitError(Exception):
+        status_code = 429
+
+    pid, _, _, _, _, _, poem_repo, doc_repo, analysis_repo, settings = _setup_fixture_env()
+    settings = settings.model_copy(
+        update={"analysis_llm_max_retries": 2, "analysis_max_revisions": 2}
+    )
+
+    class TransientClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def ainvoke(self, messages):
+            self.calls += 1
+            raise GoogleRateLimitError("429 quota exceeded")
+
+    fake_client = TransientClient()
+    llm = GeminiStanzaAnalyzerLLM(settings, structured_llm=fake_client)
+    ver = await analysis_repo.create_analysis_version(
+        AnalysisVersionCreate(poem_id=pid, version_number=1)
+    )
+    graph = build_analysis_graph(
+        settings=settings,
+        poem_repo=poem_repo,
+        doc_repo=doc_repo,
+        analysis_repo=analysis_repo,
+        analyzer_llm=llm,
+    )
+    final_state = await graph.ainvoke(
+        build_initial_analysis_state(
+            user_id=USER_A,
+            poem_id=pid,
+            analysis_version_id=ver.id,
+            workflow_run_id=uuid4(),
+            thread_id=make_analysis_thread_id(
+                user_id=USER_A, poem_id=pid, analysis_version_id=ver.id
+            ),
+            stanzas=["Line one"],
+            max_revisions=2,
+        )
+    )
+
+    assert fake_client.calls == 3  # 1 initial + 2 bounded transient retries
+    assert final_state["revision_count"] == 0  # never enters citation revision loop
+    assert final_state["workflow_status"] == "failed"
+    assert final_state["verification_findings"] == {}
+    assert final_state["failed_stanza_numbers"] == []
+    assert analysis_repo.commits == []
 
 
 @pytest.mark.asyncio
@@ -937,3 +1129,39 @@ def test_langsmith_disabled_mode_and_secret_scrubbing() -> None:
         extra_metadata={"gemini_api_key": "leak-me-not"},
     )
     assert cfg["metadata"]["gemini_api_key"] == "[REDACTED]"
+
+
+def test_gemini_35_flash_lite_structured_output_construction_offline() -> None:
+    import warnings
+    from langchain_core.messages import HumanMessage, SystemMessage
+
+    settings = Settings(
+        _env_file=None,
+        gemini_api_key="dummy-offline-test-key",
+        gemini_model="gemini-3.5-flash-lite",
+    )
+    llm = GeminiStanzaAnalyzerLLM(settings)
+
+    assert llm._chat_model is not None
+    assert llm._chat_model.model == "gemini-3.5-flash-lite"
+    assert llm._chat_model.temperature is None
+    assert llm._chat_model.profile.get("structured_output") is True
+
+    bound = llm._model
+    assert hasattr(bound, "first")
+    assert bound.first.kwargs.get("response_mime_type") == "application/json"
+    assert isinstance(bound.first.kwargs.get("response_json_schema"), dict)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        req_cfg = llm._chat_model._prepare_request(
+            [SystemMessage(content="sys"), HumanMessage(content="usr")],
+            response_mime_type="application/json",
+            response_json_schema=RawStanzaAnalysisOutput.model_json_schema(),
+        )
+    sampling_warnings = [
+        w for w in caught if "fixed sampling" in str(w.message).lower()
+    ]
+    assert sampling_warnings == []
+    assert req_cfg is not None
+

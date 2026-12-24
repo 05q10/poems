@@ -42,7 +42,7 @@ class Settings(BaseModel):
 
     # Gemini (used in LangChain/LangGraph modules)
     gemini_api_key: str | None = Field(default=None, repr=False)
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-3.5-flash-lite"
 
     # Literary Analysis LangGraph configuration
     analysis_max_revisions: int = Field(default=2, ge=0, le=5)
@@ -135,6 +135,18 @@ class Settings(BaseModel):
         if isinstance(value, (list, tuple, set)):
             return [str(item).strip() for item in value if str(item).strip()]
         raise ValueError("Expected a comma-separated string or list of strings.")
+
+    @field_validator("gemini_model")
+    @classmethod
+    def _validate_gemini_model(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("GEMINI_MODEL must not be empty.")
+        if "=" in cleaned:
+            raise ValueError(
+                "GEMINI_MODEL must contain only the model identifier, not a 'KEY=VALUE' assignment."
+            )
+        return cleaned
 
     @field_validator("supabase_url")
     @classmethod

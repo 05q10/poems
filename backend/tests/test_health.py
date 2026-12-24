@@ -126,3 +126,27 @@ def test_default_server_port_is_8001_and_supports_env_local_override(
     assert loaded.app_env == "staging"
 
 
+def test_gemini_model_validation_and_env_resolution(tmp_path: Path, monkeypatch) -> None:
+    import pytest
+    from pydantic import ValidationError
+
+    default_settings = Settings(_env_file=None)
+    assert default_settings.gemini_model == "gemini-3.5-flash-lite"
+
+    monkeypatch.delenv("GEMINI_MODEL", raising=False)
+    live_settings = Settings()
+    assert live_settings.gemini_model == "gemini-3.5-flash-lite"
+    assert "=" not in live_settings.gemini_model
+
+    bad_env = tmp_path / ".env.bad_model"
+    bad_env.write_text("GEMINI_MODEL=GEMINI_MODEL=gemini-4-neon\n", encoding="utf-8")
+    with pytest.raises(ValidationError, match="GEMINI_MODEL must contain only the model identifier"):
+        Settings(_env_file=bad_env)
+
+    empty_env = tmp_path / ".env.empty_model"
+    empty_env.write_text("GEMINI_MODEL=   \n", encoding="utf-8")
+    with pytest.raises(ValidationError, match="GEMINI_MODEL must not be empty"):
+        Settings(_env_file=empty_env)
+
+
+

@@ -1,7 +1,7 @@
 from contextlib import asynccontextmanager
 import threading
 from typing import Any, AsyncIterator, Sequence
-from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+from urllib.parse import parse_qsl, quote, urlencode, urlparse, urlunparse
 from uuid import UUID
 
 import anyio
@@ -60,7 +60,7 @@ def with_langgraph_search_path(conn_string: str) -> str:
             if existing_options
             else search_opt
         )
-    new_query = urlencode(query_items)
+    new_query = urlencode(query_items, quote_via=quote)
     return urlunparse(parsed._replace(query=new_query))
 
 

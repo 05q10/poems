@@ -42,7 +42,7 @@ Copy `backend/.env.example` to `backend/.env` or `backend/.env.local` (`.env.loc
 | `DOCUMENT_RECOVERY_BATCH_LIMIT` | No | `50` | Max documents processed per recovery batch |
 | `SUPABASE_DB_URL` | For Checkpointing | — | PostgreSQL connection URI (`psycopg`) used exclusively by LangGraph `AsyncSafePostgresSaver` targeting `search_path=langgraph,public` |
 | `GEMINI_API_KEY` | For Analysis | — | Google Gemini API key (`ChatGoogleGenerativeAI`) |
-| `GEMINI_MODEL` | For Analysis | `gemini-2.5-flash` | Default Gemini model |
+| `GEMINI_MODEL` | For Analysis | `gemini-3.5-flash-lite` | Default Gemini model |
 | `ANALYSIS_MAX_REVISIONS` | No | `2` | Maximum bounded conditional-revision cycles after citation verification failure |
 | `ANALYSIS_MAX_CONCURRENCY` | No | `4` | Maximum parallel LangGraph `Send` stanza workers (`RunnableConfig.max_concurrency`) |
 | `ANALYSIS_PASSAGES_PER_STANZA` | No | `8` | Top relevant passages selected per stanza |
