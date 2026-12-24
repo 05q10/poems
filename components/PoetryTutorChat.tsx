@@ -9,6 +9,177 @@ interface ChatMessage {
   content: string;
 }
 
+const INLINE_TOKEN_RE = /(\*\*\*[^*]+\*\*\*|\*\*[^*]+\*\*|\*[^*\n]+\*|`[^`\n]+`)/g;
+
+function renderInlineMarkdown(text: string, keyPrefix: string): React.ReactNode[] {
+  const parts: React.ReactNode[] = [];
+  let lastIndex = 0;
+
+  for (const match of text.matchAll(INLINE_TOKEN_RE)) {
+    const idx = match.index ?? 0;
+    if (idx > lastIndex) {
+      parts.push(text.slice(lastIndex, idx));
+    }
+
+    const token = match[0];
+    const tokenKey = `${keyPrefix}-${idx}`;
+    if (token.startsWith("***") && token.endsWith("***") && token.length > 6) {
+      parts.push(
+        <strong key={tokenKey} className="font-semibold italic text-amber-100">
+          {token.slice(3, -3)}
+        </strong>
+      );
+    } else if (token.startsWith("**") && token.endsWith("**") && token.length > 4) {
+      parts.push(
+        <strong key={tokenKey} className="font-semibold text-amber-100">
+          {renderInlineMarkdown(token.slice(2, -2), `${tokenKey}-b`)}
+        </strong>
+      );
+    } else if (token.startsWith("*") && token.endsWith("*") && token.length > 2) {
+      parts.push(
+        <em key={tokenKey} className="italic text-slate-50">
+          {token.slice(1, -1)}
+        </em>
+      );
+    } else if (token.startsWith("`") && token.endsWith("`") && token.length > 2) {
+      parts.push(
+        <code
+          key={tokenKey}
+          className="rounded bg-slate-800/90 px-1 py-0.5 font-mono text-xs text-amber-100"
+        >
+          {token.slice(1, -1)}
+        </code>
+      );
+    } else {
+      parts.push(token);
+    }
+
+    lastIndex = idx + token.length;
+  }
+
+  if (lastIndex < text.length) {
+    parts.push(text.slice(lastIndex));
+  }
+
+  return parts.length > 0 ? parts : [text];
+}
+
+function renderFormattedAssistantMessage(content: string): React.ReactNode {
+  const lines = content.replace(/\r\n/g, "\n").split("\n");
+  const blocks: React.ReactNode[] = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) {
+      i += 1;
+      continue;
+    }
+
+    // Heading (#, ##, ###)
+    const headingMatch = line.match(/^\s{0,3}(#{1,3})\s+(.+)$/);
+    if (headingMatch) {
+      blocks.push(
+        <h3 key={`h-${i}`} className="font-semibold text-amber-100">
+          {renderInlineMarkdown(headingMatch[2].trim(), `h-${i}`)}
+        </h3>
+      );
+      i += 1;
+      continue;
+    }
+
+    // Blockquote (> ...)
+    if (/^\s*>\s?/.test(line)) {
+      const quoteLines: string[] = [];
+      const start = i;
+      while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
+        quoteLines.push(lines[i].replace(/^\s*>\s?/, ""));
+        i += 1;
+      }
+      blocks.push(
+        <blockquote
+          key={`q-${start}`}
+          className="rounded-r-lg border-l-2 border-amber-300/60 bg-amber-200/5 py-1.5 pr-2.5 pl-3 text-amber-50/95"
+        >
+          {quoteLines.map((qLine, qIdx) => (
+            <p key={`q-${start}-${qIdx}`} className={qIdx > 0 ? "mt-1" : undefined}>
+              {renderInlineMarkdown(qLine, `q-${start}-${qIdx}`)}
+            </p>
+          ))}
+        </blockquote>
+      );
+      continue;
+    }
+
+    // Unordered list (- or * followed by space)
+    if (/^\s*[-*•]\s+/.test(line)) {
+      const items: string[] = [];
+      const start = i;
+      while (i < lines.length && /^\s*[-*•]\s+/.test(lines[i])) {
+        items.push(lines[i].replace(/^\s*[-*•]\s+/, ""));
+        i += 1;
+      }
+      blocks.push(
+        <ul key={`ul-${start}`} className="list-disc space-y-1 pl-4 text-slate-100">
+          {items.map((item, idx) => (
+            <li key={`ul-${start}-${idx}`}>
+              {renderInlineMarkdown(item, `ul-${start}-${idx}`)}
+            </li>
+          ))}
+        </ul>
+      );
+      continue;
+    }
+
+    // Ordered list (1. ...)
+    if (/^\s*\d+\.\s+/.test(line)) {
+      const items: string[] = [];
+      const start = i;
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+        items.push(lines[i].replace(/^\s*\d+\.\s+/, ""));
+        i += 1;
+      }
+      blocks.push(
+        <ol key={`ol-${start}`} className="list-decimal space-y-1 pl-4 text-slate-100">
+          {items.map((item, idx) => (
+            <li key={`ol-${start}-${idx}`}>
+              {renderInlineMarkdown(item, `ol-${start}-${idx}`)}
+            </li>
+          ))}
+        </ol>
+      );
+      continue;
+    }
+
+    // Paragraph (collect consecutive plain text lines until blank line or structural block)
+    const paraLines: string[] = [];
+    const start = i;
+    while (
+      i < lines.length &&
+      lines[i].trim() !== "" &&
+      !/^\s{0,3}#{1,3}\s+/.test(lines[i]) &&
+      !/^\s*>\s?/.test(lines[i]) &&
+      !/^\s*[-*•]\s+/.test(lines[i]) &&
+      !/^\s*\d+\.\s+/.test(lines[i])
+    ) {
+      paraLines.push(lines[i]);
+      i += 1;
+    }
+    blocks.push(
+      <p key={`p-${start}`} className="leading-relaxed">
+        {paraLines.map((pLine, pIdx) => (
+          <React.Fragment key={`p-${start}-${pIdx}`}>
+            {pIdx > 0 && <br />}
+            {renderInlineMarkdown(pLine, `p-${start}-${pIdx}`)}
+          </React.Fragment>
+        ))}
+      </p>
+    );
+  }
+
+  return <div className="space-y-2">{blocks}</div>;
+}
+
 interface PoetryTutorChatProps {
   poemSlug: string;
   poemAuthor: string;
@@ -122,13 +293,15 @@ export default function PoetryTutorChat({
             {messages.map((msg, idx) => (
               <div
                 key={idx}
-                className={`rounded-xl px-3.5 py-2.5 leading-relaxed whitespace-pre-wrap ${
+                className={`rounded-xl px-3.5 py-2.5 leading-relaxed ${
                   msg.role === "user"
-                    ? "ml-6 bg-amber-200/15 text-amber-50 ring-1 ring-amber-200/25"
+                    ? "ml-6 whitespace-pre-wrap bg-amber-200/15 text-amber-50 ring-1 ring-amber-200/25"
                     : "mr-4 bg-slate-900/80 text-slate-100 ring-1 ring-slate-300/10"
                 }`}
               >
-                {msg.content}
+                {msg.role === "assistant"
+                  ? renderFormattedAssistantMessage(msg.content)
+                  : msg.content}
               </div>
             ))}
 
