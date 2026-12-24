@@ -4,6 +4,7 @@ import React, { useState } from "react";
 import type { StanzaData } from "@/content/types";
 
 interface SnowyStageProps {
+  poemSlug?: string;
   stanzas: StanzaData[];
   activeIndex: number;
   pureView: boolean;
@@ -55,7 +56,13 @@ const STANZA_PALETTES: Record<number, { sky: string; glow: string }> = {
   },
 };
 
-export default function SnowyStage({ stanzas, activeIndex, pureView }: SnowyStageProps) {
+export default function SnowyStage({
+  poemSlug = "stopping-by-woods",
+  stanzas,
+  activeIndex,
+  pureView,
+}: SnowyStageProps) {
+  const isAutumn = poemSlug === "ode-to-autumn";
   const [failedPaths, setFailedPaths] = useState<Record<string, boolean>>({});
   const [loadedPaths, setLoadedPaths] = useState<Record<string, boolean>>({});
 
@@ -181,12 +188,14 @@ export default function SnowyStage({ stanzas, activeIndex, pureView }: SnowyStag
         </div>
       )}
 
-      {/* Subtle falling snow layer */}
+      {/* Subtle falling snow / autumn dust layer */}
       <div className="pointer-events-none absolute inset-0 overflow-hidden">
         {SNOWFLAKES.map((flake, idx) => (
           <span
             key={idx}
-            className="snowflake absolute -top-4 rounded-full bg-slate-100/80"
+            className={`snowflake absolute -top-4 rounded-full ${
+              isAutumn ? "bg-amber-200/70" : "bg-slate-100/80"
+            }`}
             style={{
               left: flake.left,
               width: `${flake.size}px`,

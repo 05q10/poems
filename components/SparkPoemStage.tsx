@@ -22,6 +22,7 @@ import type { AtlasBounds, AtlasManifest } from "@/lib/atlas/types";
 const Spark = extend(SparkRenderer);
 
 export interface SparkPoemStageProps {
+  poemSlug?: string;
   manifest: AtlasManifest;
   activeFrameIndex: number;
   totalStanzas: number;
@@ -67,8 +68,10 @@ const ZOOM_TRIGGER_COOLDOWN_MS = 2600;
  */
 function WinterSnowMotes({
   center,
+  warm = false,
 }: {
   center: [number, number, number];
+  warm?: boolean;
 }) {
   const pointsRef = useRef<THREE.Points>(null);
 
@@ -96,25 +99,31 @@ function WinterSnowMotes({
     const ctx = canvas.getContext("2d");
     if (ctx) {
       const grad = ctx.createRadialGradient(16, 16, 0, 16, 16, 16);
-      grad.addColorStop(0, "rgba(236, 244, 255, 0.92)");
-      grad.addColorStop(0.5, "rgba(198, 218, 240, 0.4)");
-      grad.addColorStop(1, "rgba(198, 218, 240, 0)");
+      if (warm) {
+        grad.addColorStop(0, "rgba(255, 224, 158, 0.88)");
+        grad.addColorStop(0.5, "rgba(232, 178, 96, 0.38)");
+        grad.addColorStop(1, "rgba(232, 178, 96, 0)");
+      } else {
+        grad.addColorStop(0, "rgba(236, 244, 255, 0.92)");
+        grad.addColorStop(0.5, "rgba(198, 218, 240, 0.4)");
+        grad.addColorStop(1, "rgba(198, 218, 240, 0)");
+      }
       ctx.fillStyle = grad;
       ctx.fillRect(0, 0, 32, 32);
     }
     const texture = new THREE.CanvasTexture(canvas);
 
     const mat = new THREE.PointsMaterial({
-      size: 0.13,
+      size: warm ? 0.12 : 0.13,
       map: texture,
       transparent: true,
-      opacity: 0.52,
+      opacity: warm ? 0.42 : 0.52,
       depthWrite: false,
       blending: THREE.AdditiveBlending,
     });
 
     return { geometry: geo, material: mat };
-  }, []);
+  }, [warm]);
 
   useFrame((state) => {
     const pts = pointsRef.current;
@@ -131,6 +140,7 @@ function WinterSnowMotes({
 }
 
 function SparkSceneGraph({
+  poemSlug = "stopping-by-woods",
   manifest,
   activeFrameIndex,
   totalStanzas,
@@ -302,7 +312,11 @@ function SparkSceneGraph({
               });
               mesh.opacity = idx === activeFrameIndex ? 1 : 0;
               mesh.visible = idx === activeFrameIndex;
-              mesh.recolor.setRGB(1.06, 1.08, 1.14);
+              if (poemSlug === "ode-to-autumn") {
+                mesh.recolor.setRGB(1.04, 1.02, 0.98);
+              } else {
+                mesh.recolor.setRGB(1.06, 1.08, 1.14);
+              }
               created.push(mesh);
               const box = mesh.getBoundingBox(true);
               const measuredBounds = box.isEmpty() ? null : box3ToAtlasBounds(box);
@@ -585,7 +599,10 @@ function SparkSceneGraph({
     if (controls && !tr.active && performance.now() >= zoomCooldownUntilRef.current) {
       const dist = cam.position.distanceTo(controls.target);
       const startDist = nominalDist * 0.8;
-      const triggerDist = Math.max(4.5, nominalDist * 0.58);
+      const triggerDist = Math.min(
+        startDist - 0.6,
+        Math.max(2.15, nominalDist * 0.58)
+      );
       const prevTriggerDist = nominalDist * 1.48;
 
       if (activeFrameIndex < totalStanzas - 1) {
@@ -662,7 +679,7 @@ function SparkSceneGraph({
         <primitive key={entry.id} object={entry.mesh} />
       ))}
 
-      <WinterSnowMotes center={snowCenter} />
+      <WinterSnowMotes center={snowCenter} warm={poemSlug === "ode-to-autumn"} />
 
       <OrbitControls
         ref={controlsRef}

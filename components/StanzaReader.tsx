@@ -79,7 +79,7 @@ export default function StanzaReader({
         </div>
 
         {/* Clean editorial verse lines sized comfortably for young readers */}
-        <div className="space-y-1.5">
+        <div className="max-h-[48vh] space-y-1.5 overflow-y-auto pr-1">
           {stanza.lines.map((line, index) => {
             const isSelected = selectedLineNumber === line.lineNumber;
             const firstChar = index === 0 ? line.text.slice(0, 1) : "";

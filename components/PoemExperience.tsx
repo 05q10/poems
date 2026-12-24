@@ -132,13 +132,19 @@ export default function PoemExperience({
     <main className="relative min-h-screen w-full overflow-hidden bg-[#0b1118]">
       {/* 2D fallback / instant painted stage visible underneath until Spark 3D completes streaming */}
       {(!sparkReady || sparkError || !manifestUrl) && (
-        <SnowyStage stanzas={stanzas} activeIndex={activeIndex} pureView={pureView} />
+        <SnowyStage
+          poemSlug={poemSlug}
+          stanzas={stanzas}
+          activeIndex={activeIndex}
+          pureView={pureView}
+        />
       )}
 
       {/* Full-viewport Spark 3D Atlas Viewfinder scene when manifest is configured */}
       {manifest && !sparkError && (
         <div className="fixed inset-0 z-0">
           <SparkPoemStage
+            poemSlug={poemSlug}
             manifest={manifest}
             activeFrameIndex={activeFrameIndex}
             totalStanzas={stanzas.length}
@@ -152,12 +158,17 @@ export default function PoemExperience({
         </div>
       )}
 
-      {/* Subtle corner loading pill while Spark streams the 4 Viewfinder splat frames */}
+      {/* Subtle corner loading pill while Spark streams the Viewfinder splat frames */}
       {manifestUrl && !sparkReady && !sparkError && (
         <div className="pointer-events-none fixed top-24 right-4 z-20 rounded-xl border border-slate-300/20 bg-slate-950/75 px-4 py-2.5 text-sm text-slate-200 shadow-lg backdrop-blur-md sm:top-auto sm:right-auto sm:bottom-6 sm:left-6">
           <div className="flex items-center gap-2">
             <span className="h-2 w-2 animate-pulse rounded-full bg-amber-300" />
-            <span>Loading 3D winter scene… {Math.round(loadProgress * 100)}%</span>
+            <span>
+              {poemSlug === "ode-to-autumn"
+                ? "Loading 3D autumn scene…"
+                : "Loading 3D winter scene…"}{" "}
+              {Math.round(loadProgress * 100)}%
+            </span>
           </div>
           <div className="mt-1.5 h-1 w-48 overflow-hidden rounded-full bg-slate-700/70">
             <div
